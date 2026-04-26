@@ -166,276 +166,387 @@ Problem Statement
 Students face challenges finding internships and job opportunities that align with their skills and aspirations. Existing platforms often lack effective filters, intuitive interfaces, and real-time updates. A dedicated portal is required to bridge the gap between students and recruiters, offering seamless applications, resume submissions, and personalized job recommendations.
 
 Solution / Code
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Online Internship and job Portal for students</title>
 
-<style>
-:root {
-  --primary: #6366f1;
-  --secondary: #06b6d4;
-  --dark: #0f172a;
-  --light: #f1f5f9;
-  --card: #ffffff;
+authMiddleware.js
+import jwt from 'jsonwebtoken';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'portal-dev-secret';
+
+export function generateToken(userId, role) {
+  return jwt.sign({ userId, role }, JWT_SECRET, { expiresIn: '24h' });
 }
 
-* { box-sizing: border-box; }
-
-body {
-  margin: 0;
-  font-family: 'Poppins', sans-serif;
-  background: linear-gradient(to right, #eef2ff, #f8fafc);
+export function verifyToken(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer '))
+    return res.status(401).json({ error: 'No token provided' });
+  try {
+    const token = authHeader.split(' ')[1];
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired token' });
+  }
 }
 
-header {
-  background: linear-gradient(135deg, var(--primary), var(--secondary));
-  color: white;
-  padding: 20px;
-  text-align: center;
-  font-size: 26px;
-  font-weight: bold;
-  letter-spacing: 1px;
+export function requireRole(...roles) {
+  return (req, res, next) => {
+    if (!roles.includes(req.user?.role))
+      return res.status(403).json({ error: 'Access denied: insufficient role' });
+    next();
+  };
 }
 
-.container {
-  max-width: 1100px;
-  margin: auto;
-  padding: 20px;
+models/User.js
+import mongoose from 'mongoose';
+import bcrypt from 'bcryptjs';
+
+const userSchema = new mongoose.Schema({
+  name:       { type: String, required: true, trim: true },
+  email:      { type: String, required: true, unique: true, lowercase: true },
+  password:   { type: String, required: true },
+  role:       { type: String, enum: ['student', 'recruiter'], required: true },
+  // Student-specific fields
+  university: String,
+  degree:     String,
+  branch:     String,
+  cgpa:       Number,
+  gradYear:   Number,
+  skills:     [String],
+  resumeUrl:  String,
+  portfolio:  { github: String, linkedin: String, website: String },
+  // Recruiter-specific fields
+  company:    String,
+  designation: String,
+  savedJobs:  [{ type: mongoose.Schema.Types.ObjectId, ref: 'Job' }],
+}, { timestamps: true });
+
+userSchema.pre('save', async function (next) {
+  if (!this.isModified('password')) return next();
+  this.password = await bcrypt.hash(this.password, 12);
+  next();
+});
+
+userSchema.methods.comparePassword = function (plain) {
+  return bcrypt.compare(plain, this.password);
+};
+
+export default mongoose.model('User', userSchema);
+
+models/Job.js
+import mongoose from 'mongoose';
+
+const jobSchema = new mongoose.Schema({
+  title:        { type: String, required: true },
+  company:      { type: String, required: true },
+  recruiter:    { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  type:         { type: String, enum: ['internship','full-time','part-time'], required: true },
+  location:     { type: String, required: true },
+  locationType: { type: String, enum: ['remote','on-site','hybrid'] },
+  stipend:      { min: Number, max: Number },
+  duration:     String,
+  skills:       [String],
+  description:  String,
+  eligibility:  String,
+  deadline:     Date,
+  isActive:     { type: Boolean, default: true },
+  applicants:   [{
+    student:     { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    status:      { type: String, enum: ['applied','reviewing','shortlisted',
+                  'rejected','offered'], default: 'applied' },
+    coverLetter: String,
+    resumeUrl:   String,
+    appliedAt:   { type: Date, default: Date.now },
+    note:        String,
+  }],
+}, { timestamps: true });
+
+jobSchema.index({ title: 'text', company: 'text', skills: 'text' });
+
+export default mongoose.model('Job', jobSchema);
+
+routes/jobRoutes.js
+import express from 'express';
+import Job from '../models/Job.js';
+import { verifyToken, requireRole } from '../authMiddleware.js';
+
+const router = express.Router();
+
+// Get all active jobs with filters
+router.get('/', async (req, res) => {
+  try {
+    const { type, location, skills, search, sort } = req.query;
+    const query = { isActive: true };
+    if (type)     query.type = type;
+    if (location) query.location = new RegExp(location, 'i');
+    if (skills)   query.skills = { $in: skills.split(',') };
+    if (search)   query.$text = { $search: search };
+    const sortOpts = sort === 'deadline' ? { deadline: 1 } : { createdAt: -1 };
+    const jobs = await Job.find(query).sort(sortOpts).limit(50);
+    res.json(jobs);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Post a new job (recruiter only)
+router.post('/', verifyToken, requireRole('recruiter'), async (req, res) => {
+  try {
+    const job = await Job.create({ ...req.body, recruiter: req.user.userId });
+    res.status(201).json(job);
+  } catch (err) { res.status(400).json({ error: err.message }); }
+});
+
+// Apply to a job (student only)
+router.post('/:id/apply', verifyToken, requireRole('student'), async (req, res) => {
+  try {
+    const job = await Job.findById(req.params.id);
+    if (!job || !job.isActive)
+      return res.status(404).json({ error: 'Job not found or closed' });
+    const alreadyApplied = job.applicants.some(
+      a => a.student.toString() === req.user.userId
+    );
+    if (alreadyApplied)
+      return res.status(400).json({ error: 'Already applied to this job' });
+    job.applicants.push({
+      student: req.user.userId,
+      coverLetter: req.body.coverLetter,
+      resumeUrl: req.body.resumeUrl,
+    });
+    await job.save();
+    res.json({ message: 'Application submitted successfully' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Update applicant status (recruiter only)
+router.patch('/:id/applicants/:appId', verifyToken, requireRole('recruiter'),
+  async (req, res) => {
+    try {
+      const job = await Job.findById(req.params.id);
+      const app = job.applicants.id(req.params.appId);
+      if (!app) return res.status(404).json({ error: 'Applicant not found' });
+      app.status = req.body.status;
+      if (req.body.note) app.note = req.body.note;
+      await job.save();
+      res.json({ message: 'Status updated', app });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+  }
+);
+
+export default router;
+
+recommendationEngine.js
+/**
+ * Scores each job listing against a student's skill set.
+ * Returns the top N jobs sorted by descending compatibility score.
+ */
+export function getRecommendations(studentSkills = [], jobs = [], topN = 10) {
+  if (!studentSkills.length) return jobs.slice(0, topN);
+
+  const normalized = studentSkills.map(s => s.toLowerCase().trim());
+
+  const scored = jobs.map(job => {
+    const jobSkills = (job.skills || []).map(s => s.toLowerCase().trim());
+    const matched   = jobSkills.filter(s => normalized.includes(s));
+    const score     = jobSkills.length > 0
+      ? (matched.length / jobSkills.length) * 100
+      : 0;
+    return { ...job, matchScore: Math.round(score) };
+  });
+
+  return scored
+    .filter(j => j.matchScore > 0)
+    .sort((a, b) => b.matchScore - a.matchScore)
+    .slice(0, topN);
 }
 
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-  gap: 20px;
+export function getMatchBadge(score) {
+  if (score >= 80) return { label: 'Excellent Match', color: 'green'  };
+  if (score >= 50) return { label: 'Good Match',      color: 'blue'   };
+  if (score >= 25) return { label: 'Partial Match',   color: 'yellow' };
+  return              { label: 'Low Match',        color: 'gray'   };
 }
 
-.card {
-  background: var(--card);
-  padding: 20px;
-  border-radius: 16px;
-  box-shadow: 0 10px 25px rgba(0,0,0,0.08);
-  transition: 0.3s;
-  position: relative;
-}
+components/JobCard.jsx
+import React from 'react';
+import { MapPin, Clock, Banknote, Bookmark, BookmarkCheck } from 'lucide-react';
+import { getMatchBadge } from '../utils/recommendationEngine.js';
 
-.card:hover {
-  transform: translateY(-8px) scale(1.02);
-}
+const JobCard = ({ job, onApply, onSave, isSaved, isApplied }) => {
+  const badge = job.matchScore != null ? getMatchBadge(job.matchScore) : null;
 
-button {
-  padding: 10px 16px;
-  border: none;
-  border-radius: 8px;
-  background: var(--primary);
-  color: white;
-  cursor: pointer;
-  font-weight: 500;
-}
+  return (
+    <div className='bg-white dark:bg-gray-800 rounded-xl shadow-sm border
+      border-gray-200 dark:border-gray-700 p-5 hover:shadow-md transition-shadow'>
 
-button:hover { background: var(--secondary); }
-
-input, select {
-  padding: 12px;
-  width: 100%;
-  margin: 8px 0;
-  border-radius: 8px;
-  border: 1px solid #ddd;
-}
-
-.flex { display: flex; gap: 10px; }
-.hidden { display: none; }
-
-.badge {
-  background: #22c55e;
-  color: white;
-  padding: 4px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-}
-
-.navbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 20px;
-}
-
-.profile {
-  font-weight: bold;
-  color: var(--dark);
-}
-
-.stats {
-  display: flex;
-  gap: 20px;
-  margin: 20px 0;
-}
-
-.stat-box {
-  flex: 1;
-  background: white;
-  padding: 15px;
-  border-radius: 12px;
-  text-align: center;
-  box-shadow: 0 5px 15px rgba(0,0,0,0.05);
-}
-
-.stat-box h3 { margin: 5px 0; }
-
-</style>
-</head>
-
-<body>
-<header>🎓 Online Internship and job Portal for students</header>
-
-<div class="container">
-
-<!-- AUTH -->
-<div id="auth">
-  <h2>Login / Register</h2>
-  <input id="name" placeholder="Name">
-  <input id="email" placeholder="Email">
-  <input id="password" type="password" placeholder="Password">
-  <button onclick="register()">Register</button>
-  <button onclick="login()">Login</button>
-</div>
-
-<!-- DASHBOARD -->
-<div id="dashboard" class="hidden">
-
-  <div class="navbar">
-    <div class="profile">👤 <span id="userName"></span></div>
-    <button onclick="logout()">Logout</button>
-  </div>
-
-  <!-- Stats -->
-  <div class="stats">
-    <div class="stat-box">
-      <h3 id="totalInternships">0</h3>
-      <p>Internships</p>
-    </div>
-    <div class="stat-box">
-      <h3 id="appliedCount">0</h3>
-      <p>Applied</p>
-    </div>
-  </div>
-
-  <!-- Search & Filter -->
-  <div class="flex">
-    <input id="search" placeholder="Search..." onkeyup="loadInternships()">
-    <select id="filter" onchange="loadInternships()">
-      <option value="">All</option>
-      <option>Google</option>
-      <option>Microsoft</option>
-      <option>Amazon</option>
-    </select>
-  </div>
-
-  <h3>💼 Internships</h3>
-  <div id="internships" class="grid"></div>
-
-  <h3>📂 Your Applications</h3>
-  <div id="applications" class="grid"></div>
-
-</div>
-</div>
-
-<script>
-let users = JSON.parse(localStorage.getItem("users")) || [];
-let applications = JSON.parse(localStorage.getItem("applications")) || [];
-
-let internships = [
-  { id: 1, title: "Frontend Developer", company: "Google" },
-  { id: 2, title: "Backend Developer", company: "Microsoft" },
-  { id: 3, title: "App Developer", company: "Amazon" },
-  { id: 4, title: "UI/UX Designer", company: "Google" },
-  { id: 5, title: "Data Scientist", company: "Microsoft" }
-];
-
-let currentUser = null;
-
-function register() {
-  users.push({ name: nameVal(), email: emailVal(), password: passVal() });
-  localStorage.setItem("users", JSON.stringify(users));
-  alert("Registered");
-}
-
-function login() {
-  const user = users.find(u => u.email === emailVal() && u.password === passVal());
-  if (user) {
-    currentUser = user;
-    document.getElementById("auth").classList.add("hidden");
-    document.getElementById("dashboard").classList.remove("hidden");
-    document.getElementById("userName").innerText = user.name;
-    updateStats();
-    loadInternships();
-    loadApplications();
-  } else alert("Invalid login");
-}
-
-function logout() { location.reload(); }
-
-function loadInternships() {
-  const s = document.getElementById("search").value.toLowerCase();
-  const f = document.getElementById("filter").value;
-
-  const container = document.getElementById("internships");
-  container.innerHTML = "";
-
-  internships
-    .filter(i => i.title.toLowerCase().includes(s))
-    .filter(i => !f || i.company === f)
-    .forEach(i => {
-      const applied = applications.some(a => a.user === currentUser.email && a.internshipId === i.id);
-
-      container.innerHTML += `
-      <div class="card">
-        <h3>${i.title}</h3>
-        <span class="badge">${i.company}</span>
-        <br><br>
-        <button onclick="apply(${i.id})" ${applied ? "disabled" : ""}>
-          ${applied ? "Applied" : "Apply Now"}
+      <div className='flex justify-between items-start mb-3'>
+        <div>
+          <h3 className='text-lg font-bold text-gray-900 dark:text-white'>{job.title}</h3>
+          <p className='text-blue-600 font-medium'>{job.company}</p>
+        </div>
+        <button onClick={() => onSave(job._id)}
+          className='text-gray-400 hover:text-blue-600 transition-colors'>
+          {isSaved
+            ? <BookmarkCheck className='w-5 h-5 text-blue-600'/>
+            : <Bookmark className='w-5 h-5'/>}
         </button>
-      </div>`;
-    });
-}
+      </div>
 
-function apply(id) {
-  applications.push({ user: currentUser.email, internshipId: id });
-  localStorage.setItem("applications", JSON.stringify(applications));
-  updateStats();
-  loadInternships();
-  loadApplications();
-}
+      <div className='flex flex-wrap gap-2 mb-3'>
+        <span className='flex items-center text-sm text-gray-500'>
+          <MapPin className='w-4 h-4 mr-1'/>{job.location}
+        </span>
+        <span className='flex items-center text-sm text-gray-500'>
+          <Clock className='w-4 h-4 mr-1'/>{job.duration || job.type}
+        </span>
+        {job.stipend?.min && (
+          <span className='flex items-center text-sm text-green-600'>
+            <Banknote className='w-4 h-4 mr-1'/>
+            {job.stipend.min.toLocaleString()} – {job.stipend.max?.toLocaleString()} /mo
+          </span>
+        )}
+      </div>
 
-function loadApplications() {
-  const container = document.getElementById("applications");
-  container.innerHTML = "";
+      <div className='flex flex-wrap gap-1 mb-4'>
+        {(job.skills || []).slice(0,5).map(skill => (
+          <span key={skill}
+            className='px-2 py-1 text-xs bg-blue-50 text-blue-700 rounded-full'>
+            {skill}
+          </span>
+        ))}
+      </div>
 
-  applications
-    .filter(a => a.user === currentUser.email)
-    .forEach(app => {
-      const i = internships.find(x => x.id === app.internshipId);
-      container.innerHTML += `
-      <div class="card">
-        <h3>${i.title}</h3>
-        <p>${i.company}</p>
-      </div>`;
-    });
-}
+      <div className='flex items-center justify-between'>
+        {badge && (
+          <span className={`text-xs font-semibold px-2 py-1 rounded-full
+            bg-${badge.color}-100 text-${badge.color}-700`}>
+            {job.matchScore}% {badge.label}
+          </span>
+        )}
+        <button
+          onClick={() => onApply(job._id)}
+          disabled={isApplied}
+          className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors
+            ${isApplied
+              ? 'bg-gray-100 text-gray-400 cursor-not-allowed'
+              : 'bg-blue-600 text-white hover:bg-blue-700'}`}>
+          {isApplied ? 'Applied' : 'Apply Now'}
+        </button>
+      </div>
+    </div>
+  );
+};
 
-function updateStats() {
-  document.getElementById("totalInternships").innerText = internships.length;
-  document.getElementById("appliedCount").innerText = applications.filter(a => a.user === currentUser.email).length;
-}
+export default JobCard;
 
-function nameVal(){return document.getElementById("name").value}
-function emailVal(){return document.getElementById("email").value}
-function passVal(){return document.getElementById("password").value}
-</script>
+components/StudentDashboard.jsx
+import React, { useState, useEffect } from 'react';
+import { Briefcase, BookmarkIcon, CheckCircle, Clock } from 'lucide-react';
+import JobCard              from './JobCard';
+import { getRecommendations } from '../utils/recommendationEngine.js';
+import axios                from 'axios';
 
-</body>
-</html>
+const STATUS_COLORS = {
+  applied:     'blue',
+  reviewing:   'yellow',
+  shortlisted: 'green',
+  rejected:    'red',
+  offered:     'purple',
+};
+
+const StudentDashboard = ({ user }) => {
+  const [jobs,         setJobs]         = useState([]);
+  const [applications, setApplications] = useState([]);
+  const [activeTab,    setActiveTab]    = useState('recommended');
+
+  useEffect(() => {
+    axios.get('/api/jobs').then(r => setJobs(r.data));
+    axios.get('/api/users/me/applications').then(r => setApplications(r.data));
+  }, []);
+
+  const recommended = getRecommendations(user.skills, jobs);
+  const appliedIds   = new Set(applications.map(a => a.jobId));
+  const savedIds     = new Set(user.savedJobs  || []);
+
+  const handleApply = async (jobId) => {
+    await axios.post(`/api/jobs/${jobId}/apply`, { resumeUrl: user.resumeUrl });
+    setApplications(prev => [...prev, { jobId, status: 'applied' }]);
+  };
+
+  const handleSave = async (jobId) => {
+    await axios.patch('/api/users/me/saved', { jobId });
+  };
+
+  return (
+    <div className='max-w-5xl mx-auto px-4 py-8'>
+      <h2 className='text-2xl font-bold mb-6 dark:text-white'>
+        Welcome back, {user.name}
+      </h2>
+
+      {/* Stats Row */}
+      <div className='grid grid-cols-4 gap-4 mb-8'>
+        {[
+          { icon: Briefcase,    label: 'Applications', value: applications.length,    color: 'blue'   },
+          { icon: CheckCircle,  label: 'Shortlisted',  value: applications.filter(a=>a.status==='shortlisted').length, color: 'green' },
+          { icon: Clock,        label: 'Pending',      value: applications.filter(a=>a.status==='applied').length,     color: 'amber' },
+          { icon: BookmarkIcon, label: 'Saved',        value: savedIds.size,          color: 'purple' },
+        ].map(({ icon: Icon, label, value, color }) => (
+          <div key={label} className={`bg-${color}-50 border border-${color}-200
+            rounded-xl p-4 flex items-center justify-between`}>
+            <div>
+              <p className={`text-xs text-${color}-600 font-medium`}>{label}</p>
+              <p className={`text-2xl font-bold text-${color}-900`}>{value}</p>
+            </div>
+            <Icon className={`w-8 h-8 text-${color}-400`}/>
+          </div>
+        ))}
+      </div>
+
+      {/* Tabs */}
+      <div className='flex space-x-4 border-b mb-6'>
+        {['recommended','all','applications'].map(tab => (
+          <button key={tab} onClick={() => setActiveTab(tab)}
+            className={`pb-2 text-sm font-medium capitalize border-b-2 transition-colors
+              ${activeTab===tab
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
+            {tab.replace('applications','My Applications')}
+          </button>
+        ))}
+      </div>
+
+      {/* Content */}
+      {activeTab === 'recommended' && (
+        <div className='grid gap-4'>
+          {recommended.map(job => (
+            <JobCard key={job._id} job={job}
+              onApply={handleApply} onSave={handleSave}
+              isApplied={appliedIds.has(job._id)}
+              isSaved={savedIds.has(job._id)} />
+          ))}
+        </div>
+      )}
+
+      {activeTab === 'applications' && (
+        <div className='space-y-3'>
+          {applications.map((app, i) => (
+            <div key={i}
+              className='bg-white dark:bg-gray-800 rounded-xl border p-4
+                flex items-center justify-between'>
+              <div>
+                <p className='font-semibold dark:text-white'>{app.jobTitle}</p>
+                <p className='text-sm text-gray-500'>{app.company}</p>
+              </div>
+              <span className={`px-3 py-1 rounded-full text-xs font-medium
+                bg-${STATUS_COLORS[app.status]}-100
+                text-${STATUS_COLORS[app.status]}-700`}>
+                {app.status.charAt(0).toUpperCase()+app.status.slice(1)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default StudentDashboard;
+
